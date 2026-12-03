@@ -462,6 +462,11 @@ def _command_free_event(event: Any) -> Any:
         return _CommandFreeEvent(getattr(event, "source", None))
 
 
+#: Missing-module names that mean "older core": fall back to ``tools.async_delegation``
+#: only for these, never for an import error raised inside the current module.
+_CANONICAL_DELEGATION_MODULES = ("agent", "agent.subagents", "agent.subagents.background")
+
+
 def _reset_via_store(source: Any, session_store: Any, session_key: str) -> Any:
     """Degraded reset without the gateway funnel: rotate the store and fire what
     is reachable from the plugin surface — in-flight async delegations end with
@@ -473,7 +478,12 @@ def _reset_via_store(source: Any, session_store: Any, session_key: str) -> Any:
     old_entry = _lookup_entry(session_store, session_key)
     old_sid = getattr(old_entry, "session_id", None)
     with contextlib.suppress(Exception):
-        from tools.async_delegation import interrupt_for_session
+        try:  # Hermes v0.23.6+; the old name there is a compat alias (through v0.26)
+            from agent.subagents.background import interrupt_for_session
+        except ModuleNotFoundError as exc:
+            if exc.name not in _CANONICAL_DELEGATION_MODULES:
+                raise  # a current core whose module failed to import is not an older core
+            from tools.async_delegation import interrupt_for_session
         interrupt_for_session(session_key=session_key, reason="session_reset",
                               parent_session_id=str(old_sid or ""))
     new_entry = session_store.reset_session(session_key)

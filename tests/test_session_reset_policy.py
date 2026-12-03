@@ -84,9 +84,11 @@ def hook_recorder(monkeypatch, _temp_hermes_home):
     """Record — never execute — the boundary side effects the reset path fires
     through host modules: ``hermes_cli.lifecycle.invoke_hook`` (the
     on_session_finalize / on_session_reset plugin hooks) and
-    ``tools.async_delegation.interrupt_for_session``. Both are patched on the
-    source module, and the plugin imports them lazily at call time, so the
-    recorders intercept every path (funnel tail and degraded fallback)."""
+    ``interrupt_for_session`` in the async-delegation module, which is
+    ``agent.subagents.background`` on Hermes v0.23.6+ and
+    ``tools.async_delegation`` before it. Both are patched on the source
+    module, and the plugin imports them lazily at call time, so the recorders
+    intercept every path (funnel tail and degraded fallback)."""
     rec = SimpleNamespace(lifecycle=[], interrupts=[])
     if HERMES_TREE.is_dir():
         sys.path.insert(0, str(HERMES_TREE))
@@ -98,7 +100,12 @@ def hook_recorder(monkeypatch, _temp_hermes_home):
     except Exception:
         pass  # tree not importable here: the plugin's own try/suppress covers it
     try:
-        import tools.async_delegation as async_delegation
+        try:
+            import agent.subagents.background as async_delegation
+        except ModuleNotFoundError as exc:  # same selection rule as the plugin
+            if exc.name not in ("agent", "agent.subagents", "agent.subagents.background"):
+                raise
+            import tools.async_delegation as async_delegation
         monkeypatch.setattr(
             async_delegation, "interrupt_for_session",
             lambda **kw: rec.interrupts.append(kw) or 0)
@@ -425,6 +432,68 @@ def test_maybe_reset_funnel_failure_before_rotation_falls_back(plugin, tmp_path,
     assert new_entry.session_id != "seed-sid"
     assert new_entry.is_fresh_reset is True
     assert hook_recorder.interrupts  # fallback still ends old delegations
+
+def test_store_fallback_internal_import_error_skips_legacy_and_still_rotates(
+        plugin, tmp_path, hook_recorder, monkeypatch):
+    """A current core whose delegation module fails while importing is not an
+    older core: the legacy ``tools.async_delegation`` name is never tried, and
+    the degraded reset still rotates and fires the lifecycle pair."""
+    import importlib.abc
+    import importlib.machinery
+    from types import ModuleType
+
+    store = _make_real_store(tmp_path)
+    key, _entry = _seed_route(store, updated_minutes_ago=120)
+    gateway = _Gw(_session_key_for_source=lambda src: key)
+    event = SimpleNamespace(source=_real_source(), internal=False)
+
+    attempts = []
+
+    class _FailingLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            raise ImportError("simulated failure inside agent.subagents.background")
+
+    class _Probe(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname in ("agent.subagents.background", "tools.async_delegation"):
+                attempts.append(fullname)
+            if fullname == "agent.subagents.background":
+                return importlib.machinery.ModuleSpec(fullname, _FailingLoader())
+            return None
+
+    for pkg in ("agent", "agent.subagents"):  # older cores lack the package: stand one in
+        try:
+            importlib.import_module(pkg)
+        except ModuleNotFoundError:
+            stub = ModuleType(pkg)
+            stub.__path__ = []
+            monkeypatch.setitem(sys.modules, pkg, stub)
+    for name in ("agent.subagents.background", "tools.async_delegation"):
+        # A re-import during the test rebinds the parent package attribute too; snapshot
+        # it (None placeholder when absent) so teardown restores it with sys.modules.
+        parent, _, child = name.rpartition(".")
+        if parent in sys.modules:
+            monkeypatch.setattr(sys.modules[parent], child,
+                                getattr(sys.modules[parent], child, None), raising=False)
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_Probe(), *sys.meta_path])
+
+    policy = {"mode": "idle", "idle_minutes": 60}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+
+    assert attempts == ["agent.subagents.background"]  # no legacy retry
+    assert hook_recorder.interrupts == []
+    new_entry = store.lookup_by_session_key(key)
+    assert new_entry.session_id != "seed-sid"
+    assert new_entry.is_fresh_reset is True
+    fired = [name for name, _ in hook_recorder.lifecycle]
+    assert "on_session_finalize" in fired
+    assert "on_session_reset" in fired
+
 
 def test_maybe_reset_funnel_failure_after_rotation_keeps_result(plugin, tmp_path, hook_recorder):
     """A funnel that rotates and THEN blows up (banner/tip tail) must not trigger
