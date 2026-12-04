@@ -86,7 +86,7 @@ session_reset:
 `mode: none` or an absent block disables the plugin entirely (no reset, no log
 noise).
 
-Optional settings, all off by default:
+The following example enables optional settings:
 
 ```yaml
 session_reset:
@@ -116,8 +116,10 @@ For example, after an idle reset you see “Session reset after inactivity.”
 followed by the agent's normal reply. If delivery fails or times out, Hermes
 still handles your message. Set `session_reset.notify_timeout_seconds` to a
 positive number of seconds (fractions are allowed) to change the wait. The
-default is 5 seconds and also applies to invalid values. This setting only
-applies when notifications are enabled.
+default is 5 seconds, and the configured wait is capped at 30 seconds to
+limit delays to the triggering message. Invalid values log a warning and
+fall back to the default. This setting only applies when notifications are
+enabled.
 
 ### `daily_min_idle_minutes`
 

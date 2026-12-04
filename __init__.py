@@ -167,7 +167,6 @@ import inspect
 import logging
 import math
 import re
-import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -536,9 +535,10 @@ async def _reset_session(gateway: Any, event: Any, source: Any, session_store: A
 
 
 def _notice_timeout_seconds(policy: Dict[str, Any]) -> float:
-    value = policy.get("notify_timeout_seconds")
-    if type(value) in (int, float) and 0 < value <= sys.float_info.max:
-        return float(value)
+    value = policy.get("notify_timeout_seconds", 5)
+    if type(value) in (int, float) and 0 < value < math.inf:
+        return float(min(value, 30))
+    logger.warning("session-reset-policy: invalid notify_timeout_seconds; using 5 seconds")
     return 5.0
 
 
