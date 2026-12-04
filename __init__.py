@@ -160,6 +160,7 @@ Compatibility notes
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import inspect
@@ -533,6 +534,25 @@ async def _reset_session(gateway: Any, event: Any, source: Any, session_store: A
     return _reset_via_store(source, session_store, session_key)
 
 
+async def _send_reset_notice(gateway: Any, event: Any, source: Any, reason: str) -> None:
+    """Deliver a best-effort notice before dispatching the triggering message."""
+    try:
+        adapter = gateway._adapter_for_source(source)
+        if adapter is None:
+            return
+        metadata = gateway._thread_metadata_for_source(
+            source, reply_to_message_id=getattr(event, "message_id", None))
+        message = ("Session reset after inactivity." if reason == "idle"
+                   else "Session reset at the daily boundary.")
+        # Adapter retries should not stall the user's turn indefinitely.
+        result = await asyncio.wait_for(
+            adapter.send(source.chat_id, message, metadata=metadata), timeout=5)
+        if result is not None and not result.success:
+            logger.warning("session-reset-policy: could not deliver reset notice")
+    except Exception:
+        logger.warning("session-reset-policy: could not deliver reset notice", exc_info=True)
+
+
 async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
                        session_key: Optional[str] = None, **_extra: Any) -> Optional[Dict[str, str]]:
     """pre_gateway_dispatch body: reset the session when the policy says so.
@@ -629,6 +649,8 @@ async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
             logger.debug("session_reset clock stamp failed", exc_info=True)
         if carry_tail and new_sid:
             _arm_carry_over(str(new_sid), str(old_sid), reason, now, carry_tail, carry_cfg)
+        if new_sid and policy.get("notify") is True:
+            await _send_reset_notice(gateway, event, source, reason)
     logger.info(
         "session-reset-policy: reset %s (reason=%s, new session %s)",
         key, reason, new_sid or "?",

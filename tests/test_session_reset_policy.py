@@ -1046,6 +1046,79 @@ def test_issue14_clock_stamped_when_funnel_throws_after_rotating(plugin, tmp_pat
     assert store.get_session_metadata(key, "pending_work") == {"queue": "review", "id": 7}
 
 
+@pytest.mark.parametrize(
+    ("policy", "expected_notice"),
+    [
+        ({"mode": "idle"}, None),
+        ({"mode": "idle", "notify": False}, None),
+        ({"mode": "idle", "notify": "true"}, None),
+        ({"mode": "idle", "notify": True}, "Session reset after inactivity."),
+        ({"mode": "daily", "notify": True}, "Session reset at the daily boundary."),
+    ],
+)
+def test_reset_notice_is_opt_in_and_sent_to_the_originating_topic(
+    plugin, tmp_path, monkeypatch, policy, expected_notice,
+):
+    now = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    _freeze_plugin_now(plugin, monkeypatch, now)
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store)
+    store.set_session_metadata(key, "srp_last_user_inbound", (now - timedelta(hours=5)).isoformat())
+    gateway, _, slash_mod = _real_funnel_gateway(store, key)
+    monkeypatch.setattr(slash_mod, "t", lambda key_name, **kw: key_name)
+    event = _real_event("First message after a break")
+    event.source.thread_id = "42"
+    event.message_id = "123"
+    runner = _import_tree_module("gateway.run").GatewayRunner
+    for name in ("_thread_metadata_for_source", "_thread_metadata_for_target"):
+        setattr(gateway, name, getattr(runner, name).__get__(gateway))
+    gateway._is_telegram_dm_topic_target = runner._is_telegram_dm_topic_target
+
+    sessions_at_send = []
+
+    async def send(chat_id, text, *, metadata):
+        sessions_at_send.append(store.lookup_by_session_key(key).session_id)
+        return SimpleNamespace(success=True)
+
+    adapter = SimpleNamespace(send=mock.AsyncMock(side_effect=send))
+    gateway._adapter_for_source = mock.Mock(return_value=adapter)
+    policy = {"idle_minutes": 60, "at_hour": 4, **policy}
+    monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: policy)
+    assert _run(plugin._maybe_reset(event, gateway, store)) is None
+    new_sid = store.lookup_by_session_key(key).session_id
+    assert new_sid != "seed-sid"
+    assert event.text == "First message after a break"
+    assert _run(plugin._maybe_reset(event, gateway, store)) is None
+    if expected_notice:
+        gateway._adapter_for_source.assert_called_once_with(event.source)
+        adapter.send.assert_awaited_once()
+        assert sessions_at_send == [new_sid]
+        assert adapter.send.await_args.args == (event.source.chat_id, expected_notice)
+        metadata = adapter.send.await_args.kwargs["metadata"]
+        assert metadata["thread_id"] == "42"
+        assert metadata["telegram_reply_to_message_id"] == "123"
+    else:
+        gateway._adapter_for_source.assert_not_called()
+
+
+def test_reset_notice_delivery_failure_allows_dispatch(plugin, tmp_path, monkeypatch, caplog):
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=120)
+    adapter = SimpleNamespace(send=mock.AsyncMock(side_effect=RuntimeError("adapter unavailable")))
+    gateway = _Gw(
+        _session_key_for_source=lambda source: key,
+        _adapter_for_source=lambda source: adapter,
+        _thread_metadata_for_source=lambda source, **kw: None,
+    )
+    monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: {
+        "mode": "idle", "idle_minutes": 60, "notify": True,
+    })
+    assert _run(plugin._maybe_reset(_real_event("hello"), gateway, store)) is None
+    assert store.lookup_by_session_key(key).session_id != "seed-sid"
+    adapter.send.assert_awaited_once()
+    assert "could not deliver reset notice" in caplog.text
+
+
 def test_policy_reset_does_not_write_core_session_state(plugin, tmp_path, hook_recorder, monkeypatch):
     """The old session's row belongs to core: a policy reset goes through the /new funnel and keeps
     core's own ``session_reset`` end reason. The plugin must not rewrite it (the review on the 0.4.2

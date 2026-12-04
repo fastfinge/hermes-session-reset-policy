@@ -86,14 +86,14 @@ session_reset:
 `mode: none` or an absent block disables the plugin entirely (no reset, no log
 noise).
 
-Two optional keys, both off by default (an existing config behaves exactly as
-before):
+Optional settings, all off by default:
 
 ```yaml
 session_reset:
   mode: both
   idle_minutes: 1440
   at_hour: 4
+  notify: true                 # send a chat notice after an automatic reset
   daily_min_idle_minutes: 180   # daily cut only after >= 3 h without a user message
   carry_over:
     enabled: true               # default false
@@ -105,6 +105,15 @@ session_reset:
     pointer_turns: 3            # later model calls that get a 1-line pointer (0-20)
     session_search_hint: true   # point the agent at session_search(session_id=...)
 ```
+
+### `notify`
+
+Set `session_reset.notify: true` to send a separate chat message after a
+successful idle or daily reset. The notice goes to the originating chat or
+thread before Hermes handles the triggering message in the fresh session.
+For example, after an idle reset you see “Session reset after inactivity.”
+followed by the agent's normal reply. If delivery fails, Hermes still handles
+your message.
 
 ### `daily_min_idle_minutes`
 
