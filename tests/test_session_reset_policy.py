@@ -1046,6 +1046,144 @@ def test_issue14_clock_stamped_when_funnel_throws_after_rotating(plugin, tmp_pat
     assert store.get_session_metadata(key, "pending_work") == {"queue": "review", "id": 7}
 
 
+@pytest.mark.parametrize(
+    ("policy", "expected_notice"),
+    [
+        ({"mode": "idle"}, None),
+        ({"mode": "idle", "notify": False}, None),
+        ({"mode": "idle", "notify": "true"}, None),
+        ({"mode": "idle", "notify": True}, "Session reset after inactivity."),
+        ({"mode": "daily", "notify": True}, "Session reset at the daily boundary."),
+    ],
+)
+def test_reset_notice_is_opt_in_and_sent_to_the_originating_topic(
+    plugin, tmp_path, monkeypatch, policy, expected_notice,
+):
+    now = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    _freeze_plugin_now(plugin, monkeypatch, now)
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store)
+    store.set_session_metadata(key, "srp_last_user_inbound", (now - timedelta(hours=5)).isoformat())
+    gateway, _, slash_mod = _real_funnel_gateway(store, key)
+    monkeypatch.setattr(slash_mod, "t", lambda key_name, **kw: key_name)
+    event = _real_event("First message after a break")
+    event.source.thread_id = "42"
+    event.message_id = "123"
+    runner = _import_tree_module("gateway.run").GatewayRunner
+    for name in ("_thread_metadata_for_source", "_thread_metadata_for_target",
+                 "_hm_pre_gateway_dispatch_hook", "_hm_admit_event"):
+        setattr(gateway, name, getattr(runner, name).__get__(gateway))
+    gateway._is_telegram_dm_topic_target = runner._is_telegram_dm_topic_target
+
+    gateway._scale_to_zero_note_real_inbound = lambda: None
+    gateway._admit_bot_message_for_source = lambda source: True
+    gateway._admit_bot_chain = lambda event: True
+
+    async def invoke_hook(name, **kwargs):
+        assert name == "pre_gateway_dispatch"
+        return [await plugin._maybe_reset(**kwargs)]
+
+    lifecycle = _import_tree_module("hermes_cli.lifecycle")
+    monkeypatch.setattr(lifecycle, "ainvoke_hook", invoke_hook)
+    sessions_at_send = []
+
+    async def send(chat_id, text, *, metadata):
+        sessions_at_send.append(store.lookup_by_session_key(key).session_id)
+        return SimpleNamespace(success=True)
+
+    adapter = SimpleNamespace(send=mock.AsyncMock(side_effect=send))
+    gateway._adapter_for_source = mock.Mock(return_value=adapter)
+    policy = {"idle_minutes": 60, "at_hour": 4, **policy}
+    monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: policy)
+    assert _run(gateway._hm_admit_event(event)) == (event, event.source, False)
+    new_sid = store.lookup_by_session_key(key).session_id
+    assert new_sid != "seed-sid"
+    assert event.text == "First message after a break"
+    assert _run(gateway._hm_admit_event(event)) == (event, event.source, False)
+    if expected_notice:
+        gateway._adapter_for_source.assert_called_once_with(event.source)
+        adapter.send.assert_awaited_once()
+        assert sessions_at_send == [new_sid]
+        assert adapter.send.await_args.args == (event.source.chat_id, expected_notice)
+        metadata = adapter.send.await_args.kwargs["metadata"]
+        assert metadata["thread_id"] == "42"
+        assert metadata["telegram_reply_to_message_id"] == "123"
+    else:
+        gateway._adapter_for_source.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("timeout_setting", "expected_timeout", "invalid"),
+    [
+        ({}, 5.0, False),
+        ({"notify_timeout_seconds": 0.25}, 0.25, False),
+        ({"notify_timeout_seconds": 600}, 30.0, False),
+        ({"notify_timeout_seconds": True}, 5.0, True),
+        ({"notify_timeout_seconds": 0}, 5.0, True),
+        ({"notify_timeout_seconds": -1}, 5.0, True),
+        ({"notify_timeout_seconds": "2"}, 5.0, True),
+        ({"notify_timeout_seconds": float("inf")}, 5.0, True),
+    ],
+)
+def test_notice_timeout_config(plugin, caplog, timeout_setting, expected_timeout, invalid):
+    assert plugin._notice_timeout_seconds(timeout_setting) == expected_timeout
+    assert ("invalid notify_timeout_seconds" in caplog.text) is invalid
+
+
+@pytest.mark.parametrize("delivery", ["success", "failure", "exception", "timeout", "no_adapter"])
+def test_notice_delivery_after_fallback_reset(plugin, tmp_path, monkeypatch, caplog, delivery):
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=120)
+    cancelled = []
+
+    async def send(*args, **kwargs):
+        if delivery == "exception":
+            raise RuntimeError("adapter unavailable")
+        if delivery == "timeout":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+        return SimpleNamespace(success=delivery == "success")
+
+    adapter = SimpleNamespace(send=mock.AsyncMock(side_effect=send))
+    gateway = _Gw(
+        _session_key_for_source=lambda source: key,
+        _adapter_for_source=lambda source: None if delivery == "no_adapter" else adapter,
+        _thread_metadata_for_source=lambda source, **kw: None,
+    )
+    monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: {
+        "mode": "idle", "idle_minutes": 60, "notify": True, "notify_timeout_seconds": 0.02,
+    })
+    assert _run(plugin._maybe_reset(_real_event("hello"), gateway, store)) is None
+    assert store.lookup_by_session_key(key).session_id != "seed-sid"
+    if delivery == "no_adapter":
+        adapter.send.assert_not_awaited()
+    else:
+        adapter.send.assert_awaited_once()
+    assert cancelled == ([True] if delivery == "timeout" else [])
+    assert ("could not deliver reset notice" in caplog.text) is (
+        delivery in {"failure", "exception", "timeout"})
+
+
+@pytest.mark.parametrize("reset_outcome", ["deferred", "failed", "same_session"])
+def test_no_notice_without_confirmed_reset(plugin, tmp_path, monkeypatch, reset_outcome):
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=120,
+                         token="active" if reset_outcome == "deferred" else None)
+    if reset_outcome == "failed":
+        store.reset_session = mock.Mock(side_effect=RuntimeError("reset failed"))
+    elif reset_outcome == "same_session":
+        store.reset_session = mock.Mock(return_value=store.lookup_by_session_key(key))
+    gateway = _Gw(_session_key_for_source=lambda source: key, _adapter_for_source=mock.Mock())
+    monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: {
+        "mode": "idle", "idle_minutes": 60, "notify": True,
+    })
+    assert _run(plugin._maybe_reset(_real_event("hello"), gateway, store)) is None
+    assert store.lookup_by_session_key(key).session_id == "seed-sid"
+    gateway._adapter_for_source.assert_not_called()
+
+
 def test_policy_reset_does_not_write_core_session_state(plugin, tmp_path, hook_recorder, monkeypatch):
     """The old session's row belongs to core: a policy reset goes through the /new funnel and keeps
     core's own ``session_reset`` end reason. The plugin must not rewrite it (the review on the 0.4.2
