@@ -1101,7 +1101,16 @@ def test_reset_notice_is_opt_in_and_sent_to_the_originating_topic(
         gateway._adapter_for_source.assert_not_called()
 
 
-def test_reset_notice_delivery_failure_allows_dispatch(plugin, tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("timeout_setting", "expected_timeout"),
+    [({}, 5.0), ({"notify_timeout_seconds": 0.25}, 0.25),
+     ({"notify_timeout_seconds": True}, 5.0), ({"notify_timeout_seconds": 0}, 5.0),
+     ({"notify_timeout_seconds": -1}, 5.0), ({"notify_timeout_seconds": "2"}, 5.0),
+     ({"notify_timeout_seconds": float("inf")}, 5.0)],
+)
+def test_reset_notice_delivery_failure_allows_dispatch(
+    plugin, tmp_path, monkeypatch, caplog, timeout_setting, expected_timeout,
+):
     store = _make_real_store(tmp_path)
     key, _ = _seed_route(store, updated_minutes_ago=120)
     adapter = SimpleNamespace(send=mock.AsyncMock(side_effect=RuntimeError("adapter unavailable")))
@@ -1111,9 +1120,13 @@ def test_reset_notice_delivery_failure_allows_dispatch(plugin, tmp_path, monkeyp
         _thread_metadata_for_source=lambda source, **kw: None,
     )
     monkeypatch.setattr(plugin, "_read_session_reset_policy", lambda profile: {
-        "mode": "idle", "idle_minutes": 60, "notify": True,
+        "mode": "idle", "idle_minutes": 60, "notify": True, **timeout_setting,
     })
+    wait_for = mock.AsyncMock(wraps=asyncio.wait_for)
+    monkeypatch.setattr(plugin.asyncio, "wait_for", wait_for)
     assert _run(plugin._maybe_reset(_real_event("hello"), gateway, store)) is None
+    wait_for.assert_awaited_once()
+    assert wait_for.await_args.kwargs["timeout"] == expected_timeout
     assert store.lookup_by_session_key(key).session_id != "seed-sid"
     adapter.send.assert_awaited_once()
     assert "could not deliver reset notice" in caplog.text

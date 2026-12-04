@@ -94,6 +94,7 @@ session_reset:
   idle_minutes: 1440
   at_hour: 4
   notify: true                 # send a chat notice after an automatic reset
+  notify_timeout_seconds: 5    # maximum wait for notice delivery
   daily_min_idle_minutes: 180   # daily cut only after >= 3 h without a user message
   carry_over:
     enabled: true               # default false
@@ -112,8 +113,11 @@ Set `session_reset.notify: true` to send a separate chat message after a
 successful idle or daily reset. The notice goes to the originating chat or
 thread before Hermes handles the triggering message in the fresh session.
 For example, after an idle reset you see “Session reset after inactivity.”
-followed by the agent's normal reply. If delivery fails, Hermes still handles
-your message.
+followed by the agent's normal reply. If delivery fails or times out, Hermes
+still handles your message. Set `session_reset.notify_timeout_seconds` to a
+positive number of seconds (fractions are allowed) to change the wait. The
+default is 5 seconds and also applies to invalid values. This setting only
+applies when notifications are enabled.
 
 ### `daily_min_idle_minutes`
 

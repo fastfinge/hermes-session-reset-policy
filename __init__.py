@@ -167,6 +167,7 @@ import inspect
 import logging
 import math
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -534,7 +535,15 @@ async def _reset_session(gateway: Any, event: Any, source: Any, session_store: A
     return _reset_via_store(source, session_store, session_key)
 
 
-async def _send_reset_notice(gateway: Any, event: Any, source: Any, reason: str) -> None:
+def _notice_timeout_seconds(policy: Dict[str, Any]) -> float:
+    value = policy.get("notify_timeout_seconds")
+    if type(value) in (int, float) and 0 < value <= sys.float_info.max:
+        return float(value)
+    return 5.0
+
+
+async def _send_reset_notice(gateway: Any, event: Any, source: Any, reason: str,
+                             timeout_seconds: float) -> None:
     """Deliver a best-effort notice before dispatching the triggering message."""
     try:
         adapter = gateway._adapter_for_source(source)
@@ -546,7 +555,7 @@ async def _send_reset_notice(gateway: Any, event: Any, source: Any, reason: str)
                    else "Session reset at the daily boundary.")
         # Adapter retries should not stall the user's turn indefinitely.
         result = await asyncio.wait_for(
-            adapter.send(source.chat_id, message, metadata=metadata), timeout=5)
+            adapter.send(source.chat_id, message, metadata=metadata), timeout=timeout_seconds)
         if result is not None and not result.success:
             logger.warning("session-reset-policy: could not deliver reset notice")
     except Exception:
@@ -650,7 +659,8 @@ async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
         if carry_tail and new_sid:
             _arm_carry_over(str(new_sid), str(old_sid), reason, now, carry_tail, carry_cfg)
         if new_sid and policy.get("notify") is True:
-            await _send_reset_notice(gateway, event, source, reason)
+            await _send_reset_notice(
+                gateway, event, source, reason, _notice_timeout_seconds(policy))
     logger.info(
         "session-reset-policy: reset %s (reason=%s, new session %s)",
         key, reason, new_sid or "?",
