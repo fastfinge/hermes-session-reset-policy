@@ -43,11 +43,24 @@ dispatch, the plugin:
    without the gateway-side cache/scope teardown.
 5. Otherwise — and also right after a confirmed successful rotation (including
    a reset funnel that threw after having already rotated) — records this
-   message's arrival time as the new clock value (via ``set_session_metadata``,
-   which deliberately does not touch ``updated_at``). The post-reset stamp
-   matters when the reset funnel preserves entry metadata: the replacement
-   entry would otherwise carry the OLD clock across the boundary, and the next
-   message would re-cross it and rotate a second time (issue #14).
+   message's arrival time as the new clock value (which deliberately does not
+   touch ``updated_at``). The post-reset stamp matters when the reset funnel
+   preserves entry metadata: the replacement entry would otherwise carry the
+   OLD clock across the boundary, and the next message would re-cross it and
+   rotate a second time (issue #14). The stamp is (a) rate-limited — a
+   per-message re-stamp only fires when the stored value is at least
+   ``stamp_min_interval_s`` (default 60 s) old, which bounds the clock's lag
+   behind the true last-inbound time far below any idle/daily threshold — and
+   (b) persisted through the store's single-row UPSERT fast path
+   (``_save_entry``) instead of ``set_session_metadata``, whose
+   ``_update_entry`` -> ``_save()`` chain rewrites EVERY routing row (DELETE +
+   INSERT of the whole index). On the 12k-row production index that full
+   rewrite held the state.db writer mutex 5-10 s ON THE GATEWAY EVENT LOOP
+   per inbound message — the missed-liveness exit-75 restarts and kanban
+   dispatcher starvation of t_7c799c7b. The fast path persists one row and
+   falls back to the full rewrite only if the upsert fails; when the store's
+   private surface is unavailable the public ``set_session_metadata`` call is
+   used (still rate-limited for per-message stamps).
 
 The event handed to the reset funnel is stripped of its text: the funnel
 treats ``event.get_command_args()`` as ``/new <title>``, and on a plain
@@ -166,6 +179,7 @@ import dataclasses
 import inspect
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -175,7 +189,7 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger("hermes.plugins.session_reset_policy")
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 _META_KEY = "srp_last_user_inbound"
 
@@ -214,6 +228,84 @@ def _session_lock(session_key: str) -> asyncio.Lock:
 # the older unwrapped name only as a fallback for trees that predate it.
 _AUTH_HELPERS = ("_is_user_authorized_for_source", "_is_user_authorized")
 _auth_helper_warned = False
+
+# Default minimum age of the stored clock before a new message may rewrite it.
+# Bounds stamp write frequency; the clock's lag behind the true last-inbound
+# time stays <= this interval, which is negligible against idle thresholds
+# configured in minutes-to-hours (fleet policy: idle_minutes=1440, at_hour=4).
+_STAMP_MIN_INTERVAL_S_DEFAULT = 60.0
+
+
+def _stamp_min_interval_s(policy: Optional[Dict[str, Any]]) -> float:
+    """Minimum clock age (seconds) before a stamp may overwrite it.
+
+    Resolution: policy key ``stamp_min_interval_s`` (per-profile config), else
+    env ``SRP_STAMP_MIN_INTERVAL_S``, else the 60 s default. Malformed or
+    non-positive values fall back to the default (fail-safe: stamping more
+    often is never wrong for correctness, only for write volume).
+    """
+    raw: Any = None
+    if isinstance(policy, dict):
+        raw = policy.get("stamp_min_interval_s")
+    if raw is None:
+        raw = os.environ.get("SRP_STAMP_MIN_INTERVAL_S")
+    try:
+        value = float(raw) if raw is not None else _STAMP_MIN_INTERVAL_S_DEFAULT
+    except (TypeError, ValueError):
+        return _STAMP_MIN_INTERVAL_S_DEFAULT
+    return value if value > 0 else _STAMP_MIN_INTERVAL_S_DEFAULT
+
+
+def _clock_is_stale(entry: Any, now: datetime, min_interval_s: float) -> bool:
+    """True when the route's stored clock is missing, unparseable, or at least
+    *min_interval_s* old — i.e. a new stamp would materially advance it.
+
+    Only the plugin's own metadata clock counts here: the ``updated_at`` /
+    ``created_at`` migration fallback (``_last_user_inbound``) must not suppress
+    the FIRST stamp on a pre-plugin route.
+    """
+    meta = getattr(entry, "metadata", None) or {}
+    stored = _parse_iso(meta.get(_META_KEY)) if isinstance(meta, dict) else None
+    if stored is None:
+        return True
+    return (now - stored).total_seconds() >= min_interval_s
+
+
+def _stamp_clock(session_store: Any, session_key: str, iso_now: str) -> None:
+    """Persist the user-activity clock WITHOUT a full routing rewrite.
+
+    ``SessionStore.set_session_metadata`` routes through ``_update_entry`` ->
+    ``_save()``, a full rewrite of every routing row. The store's own per-turn
+    fast path (``_save_entry``: single-row UPSERT under the routing generation
+    counter, full rewrite only as its own fallback) persists exactly one row.
+    Private-attribute access follows this plugin's existing pattern
+    (``_handle_reset_command`` / ``_session_key_for_source``): any missing or
+    failing piece degrades to the public ``set_session_metadata`` call, which
+    is correct — just slower. The mutate-then-save sequence mirrors the
+    store's own metadata-only pattern (snapshot/mutate under ``_lock``,
+    persist via the fast path); ``lock_held=True`` keeps the mutate and the
+    serialization atomic against concurrent structural transitions.
+    """
+    lock = getattr(session_store, "_lock", None)
+    save_entry = getattr(session_store, "_save_entry", None)
+    entry_locked = getattr(session_store, "_entry_locked", None)
+    if lock is not None and save_entry is not None and entry_locked is not None:
+        try:
+            with lock:
+                entry = entry_locked(session_key)
+                if entry is None:
+                    return  # route vanished between lookup and stamp
+                meta = getattr(entry, "metadata", None)
+                if not isinstance(meta, dict):
+                    raise AttributeError("entry has no mutable metadata dict")
+                meta[_META_KEY] = iso_now
+                save_entry(session_key, lock_held=True)
+            return
+        except Exception:
+            logger.debug(
+                "session_reset fast-path clock stamp failed for %s; falling "
+                "back to set_session_metadata", session_key, exc_info=True)
+    session_store.set_session_metadata(session_key, _META_KEY, iso_now)
 
 
 def _read_session_reset_policy(profile: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -673,10 +765,18 @@ async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, sour
     if reason is None:
         # Not past the boundary: this message IS the user activity — advance
         # our own clock (never ``updated_at``; see module docstring).
-        try:
-            session_store.set_session_metadata(key, _META_KEY, now.isoformat())
-        except Exception:
-            logger.debug("session_reset clock stamp failed", exc_info=True)
+        #
+        # Rate-limited (t_7c799c7b): a stamp only fires when the stored clock
+        # is at least ``stamp_min_interval_s`` old, and it persists through the
+        # store's single-row UPSERT fast path instead of a full routing
+        # rewrite. Every message used to trigger a whole-index DELETE+INSERT
+        # on the gateway event loop — a 5-10 s writer-mutex hold per inbound
+        # message on the 12k-row production index.
+        if _clock_is_stale(entry, now, _stamp_min_interval_s(policy)):
+            try:
+                _stamp_clock(session_store, key, now.isoformat())
+            except Exception:
+                logger.debug("session_reset clock stamp failed", exc_info=True)
         return None
     if _session_in_flight(entry):
         logger.info(
@@ -707,9 +807,13 @@ async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, sour
         # reset carries the OLD clock onto the replacement entry; without this
         # stamp the next message re-crosses the same daily boundary and
         # rotates a second time. Only ``srp_last_user_inbound`` is written:
-        # unrelated carryover metadata is left alone.
+        # unrelated carryover metadata is left alone. Routed through the
+        # bounded fast path (t_7c799c7b) like the per-message stamp — this
+        # fires once per rotation, but a metadata-preserving funnel can leave
+        # the replacement entry on a route whose clock write would otherwise
+        # be a full routing rewrite. NOT rate-limited: it must always fire.
         try:
-            session_store.set_session_metadata(key, _META_KEY, now.isoformat())
+            _stamp_clock(session_store, key, now.isoformat())
         except Exception:
             logger.debug("session_reset clock stamp failed", exc_info=True)
         if carry_tail and new_sid:

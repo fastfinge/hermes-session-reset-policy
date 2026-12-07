@@ -576,6 +576,159 @@ def test_maybe_reset_stamps_clock_when_within_threshold(plugin, tmp_path):
     assert stamp is not None
     assert datetime.fromisoformat(stamp) >= before
 
+
+# ---------------------------------------------------------------------------
+# t_7c799c7b: clock-stamp cost control (rate limit + single-row fast path)
+# ---------------------------------------------------------------------------
+
+def test_stamp_min_interval_resolution(plugin, monkeypatch):
+    """Policy key wins over env, env wins over the 60 s default; malformed or
+    non-positive values fall back to the default."""
+    monkeypatch.delenv("SRP_STAMP_MIN_INTERVAL_S", raising=False)
+    assert plugin._stamp_min_interval_s(None) == 60.0
+    assert plugin._stamp_min_interval_s({"mode": "idle"}) == 60.0
+    monkeypatch.setenv("SRP_STAMP_MIN_INTERVAL_S", "300")
+    assert plugin._stamp_min_interval_s(None) == 300.0
+    assert plugin._stamp_min_interval_s({"stamp_min_interval_s": 900}) == 900.0
+    monkeypatch.setenv("SRP_STAMP_MIN_INTERVAL_S", "not-a-number")
+    assert plugin._stamp_min_interval_s(None) == 60.0
+    assert plugin._stamp_min_interval_s({"stamp_min_interval_s": -5}) == 60.0
+    assert plugin._stamp_min_interval_s({"stamp_min_interval_s": None}) == 60.0
+
+
+def test_clock_is_stale_first_stamp_never_suppressed(plugin):
+    """A pre-plugin route (metadata clock missing, only the updated_at
+    migration fallback) must stamp on the first message: the rate limit keys
+    off the METADATA clock alone."""
+    now = datetime.now()
+    fresh = SimpleNamespace(metadata={}, updated_at=now)
+    assert plugin._clock_is_stale(fresh, now, 60.0) is True
+    recent = SimpleNamespace(
+        metadata={"srp_last_user_inbound": (now - timedelta(seconds=10)).isoformat()})
+    assert plugin._clock_is_stale(recent, now, 60.0) is False
+    stale = SimpleNamespace(
+        metadata={"srp_last_user_inbound": (now - timedelta(seconds=120)).isoformat()})
+    assert plugin._clock_is_stale(stale, now, 60.0) is True
+    garbage = SimpleNamespace(metadata={"srp_last_user_inbound": "yesterday"})
+    assert plugin._clock_is_stale(garbage, now, 60.0) is True
+    no_meta = SimpleNamespace(updated_at=now)  # metadata attr missing entirely
+    assert plugin._clock_is_stale(no_meta, now, 60.0) is True
+
+
+def test_maybe_reset_rate_limits_clock_stamps(plugin, tmp_path):
+    """Second message inside the interval must NOT rewrite the clock; a stamp
+    older than the interval must be advanced again."""
+    store = _make_real_store(tmp_path)
+    key, entry = _seed_route(store, updated_minutes_ago=5)
+    gateway = _Gw(_session_key_for_source=lambda src: key)
+    event = SimpleNamespace(source=_real_source(), internal=False)
+    policy = {"mode": "idle", "idle_minutes": 60}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        # Message 1: no stored clock -> stamp fires.
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+        first = store.get_session_metadata(key, "srp_last_user_inbound")
+        assert first is not None
+        # Message 2 immediately after: clock is fresh -> no rewrite.
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+        assert store.get_session_metadata(key, "srp_last_user_inbound") == first
+        # Age the clock past the interval -> the next message re-stamps.
+        store.set_session_metadata(
+            key, "srp_last_user_inbound",
+            (datetime.now() - timedelta(seconds=120)).isoformat())
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+        second = store.get_session_metadata(key, "srp_last_user_inbound")
+        assert second != first
+        assert datetime.fromisoformat(second) > datetime.now() - timedelta(seconds=5)
+    # The route itself was never touched by any of the three messages.
+    assert store.lookup_by_session_key(key).session_id == "seed-sid"
+
+
+def test_stamp_clock_uses_single_row_fast_path(plugin, tmp_path):
+    """The stamp must persist through _save_entry (single-row UPSERT) and must
+    NOT go through _save()/set_session_metadata (whole-index rewrite) — the
+    t_7c799c7b event-loop stall class."""
+    import sqlite3
+
+    store = _make_real_store(tmp_path)
+    key, entry = _seed_route(store, updated_minutes_ago=5)
+
+    full_saves = []
+    real_save_entry = store._save_entry
+    fast_saves = []
+
+    def _record_full_save(*a, **kw):
+        full_saves.append((a, kw))
+        # Deliberately do NOT delegate: a full rewrite during the stamp is the
+        # failure this test exists to catch.
+
+    def _record_fast_save(session_key, **kw):
+        fast_saves.append((session_key, kw))
+        return real_save_entry(session_key, **kw)
+
+    with mock.patch.object(store, "_save", side_effect=_record_full_save), \
+         mock.patch.object(store, "_save_entry", side_effect=_record_fast_save):
+        plugin._stamp_clock(store, key, "2026-12-07T00:00:00")
+
+    assert full_saves == [], "stamp must not trigger the full routing rewrite"
+    assert fast_saves == [(key, {"lock_held": True})]
+    assert store.get_session_metadata(key, "srp_last_user_inbound") == "2026-12-07T00:00:00"
+    # Proof the single-row UPSERT reached the database (not just memory).
+    db_path = Path(os.environ["HERMES_HOME"]) / "state.db"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT entry_json FROM gateway_routing WHERE session_key = ?", (key,)).fetchall()
+    finally:
+        con.close()
+    assert rows and "2026-12-07T00:00:00" in rows[0][0]
+
+
+def test_stamp_clock_falls_back_without_private_surface(plugin):
+    """A store double exposing only the public API still gets a correct stamp
+    (slower full-save path) — private-surface drift must not lose the clock."""
+    recorded = []
+
+    class PublicOnlyStore:
+        def set_session_metadata(self, key, meta_key, value):
+            recorded.append((key, meta_key, value))
+            return True
+
+    plugin._stamp_clock(PublicOnlyStore(), "k1", "2026-12-07T00:00:01")
+    assert recorded == [("k1", "srp_last_user_inbound", "2026-12-07T00:00:01")]
+
+
+def test_stamp_clock_falls_back_when_fast_path_raises(plugin):
+    """A raising _save_entry degrades to the public path instead of losing the
+    stamp (and the fallback must run WITHOUT the store lock held)."""
+    import threading
+
+    recorded = []
+
+    class PartialStore:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._entries = {"k1": SimpleNamespace(
+                metadata={}, session_id="s-1")}
+            self._loaded = True
+
+        def _entry_locked(self, session_key):
+            return self._entries.get(session_key)
+
+        def _save_entry(self, session_key, **kw):
+            raise RuntimeError("upsert boom")
+
+        def set_session_metadata(self, key, meta_key, value):
+            # Would deadlock if the fast-path lock were still held.
+            assert not self._lock.locked()
+            recorded.append((key, meta_key, value))
+            return True
+
+    store = PartialStore()
+    plugin._stamp_clock(store, "k1", "2026-12-07T00:00:02")
+    assert recorded == [("k1", "srp_last_user_inbound", "2026-12-07T00:00:02")]
+    # The in-memory mutate already happened; the fallback re-stamps idempotently.
+    assert store._entries["k1"].metadata["srp_last_user_inbound"] == "2026-12-07T00:00:02"
+
 def test_maybe_reset_deferral_does_not_advance_clock(plugin, tmp_path):
     """Boundary past + turn in flight: defer AND leave the clock alone, so the
     next message re-evaluates the same boundary."""
