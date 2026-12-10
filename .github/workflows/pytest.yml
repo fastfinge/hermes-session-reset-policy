@@ -8,13 +8,15 @@ on:
 env:
   # The integration tests import the real gateway SessionStore/SessionEntry
   # and bind the real /new reset funnel (GatewaySessionCommandsMixin).
-  # Pinned to the v0.23.3 release (caafe538), which moves the gateway session
-  # DB onto the storage interface (persistence_assembly.open_persistence): the
-  # suite must exercise that layout, so a reset path that reaches for private
-  # session storage is caught against the tree that actually has it.
-  # Re-ran the full suite locally (82 passed on CPython 3.12 and 3.14) against
-  # a clean v0.23.3 worktree before moving the pin.
-  HERMES_REF: caafe5389ae585ef77387a962aee05b1bcf17029
+  # Pinned to the v1.0.0 release (2e0157dd). v0.23.3 (caafe538) moved the
+  # gateway session DB onto the storage interface
+  # (persistence_assembly.open_persistence): the suite must exercise that
+  # layout, so a reset path that reaches for private session storage is caught
+  # against the tree that actually has it. v1.0.0 adds the profile-scope
+  # prefetch in the /new funnel (run_inbound.py), which the gateway double
+  # must model. Re-ran the full suite (104 passed on CPython
+  # 3.13 and 3.14) against a clean v1.0.0 tree before moving the pin.
+  HERMES_REF: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
 
 jobs:
   pytest:

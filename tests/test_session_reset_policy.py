@@ -51,6 +51,10 @@ class _Gw(SimpleNamespace):
     def _is_user_authorized_for_source(self, source):
         return True
 
+    def _authorization_home_for_source(self, source):
+        # Single-profile gateway: authorize in the ambient scope (Hermes 1.0 run_inbound).
+        return None
+
 
 @pytest.fixture(autouse=True)
 def _temp_hermes_home(tmp_path, monkeypatch):
