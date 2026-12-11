@@ -174,7 +174,7 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger("hermes.plugins.session_reset_policy")
 
-__version__ = "0.4.3"
+__version__ = "0.5.0"
 
 _META_KEY = "srp_last_user_inbound"
 
