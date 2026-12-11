@@ -745,6 +745,44 @@ def test_session_lock_map_is_bounded(plugin):
     gc.collect()
     assert len(plugin._SESSION_LOCKS) == 0
 
+def test_waiter_gives_up_on_a_hung_reset(plugin, tmp_path, monkeypatch):
+    """A reset that never finishes must not wedge later messages for the route:
+    after the bounded wait a waiter evaluates on its own."""
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=120)
+    monkeypatch.setattr(plugin, "_LOCK_WAIT_SECONDS", 0.05)
+    hang = None
+
+    calls = []
+
+    async def funnel(evt):
+        calls.append(evt)
+        if len(calls) == 1:  # only the first reset hangs
+            await hang.wait()
+
+    gateway = _Gw(_session_key_for_source=lambda src: key, _handle_reset_command=funnel)
+    done = []
+
+    async def hook(name, delay):
+        await asyncio.sleep(delay)
+        event = SimpleNamespace(source=_real_source(), internal=False, get_command_args=lambda: name)
+        await plugin._maybe_reset(event, gateway, store)
+        done.append(name)
+
+    async def scenario():
+        nonlocal hang
+        hang = asyncio.Event()
+        first = asyncio.ensure_future(hook("msg1", 0))
+        await asyncio.wait_for(hook("msg2", 0.01), 2)
+        hang.set()
+        await first
+
+    policy = {"mode": "idle", "idle_minutes": 60}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        _run(scenario())
+    assert done == ["msg2", "msg1"]
+    assert len(calls) == 2  # the waiter fell back to the unserialized path
+
 
 # ---------------------------------------------------------------------------
 # The REAL /new reset funnel — GatewaySessionCommandsMixin bodies bound to a

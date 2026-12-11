@@ -183,6 +183,8 @@ _META_KEY = "srp_last_user_inbound"
 # Weak values: an entry lives only while some coroutine holds or waits on its
 # lock, so the map stays bounded by in-flight messages, with no pruning.
 _SESSION_LOCKS: "weakref.WeakValueDictionary[Any, asyncio.Lock]" = weakref.WeakValueDictionary()
+# Longest a message waits behind an in-flight reset before evaluating anyway.
+_LOCK_WAIT_SECONDS = 30.0
 
 
 def _session_lock(session_key: str) -> asyncio.Lock:
@@ -641,8 +643,21 @@ async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
         return None
     # Hold the route's lock across lookup, evaluation and reset: a message that
     # arrives while an earlier one is resetting waits, then re-reads the route.
-    async with _session_lock(key):
+    # The wait is bounded: pre_gateway_dispatch has no gateway timeout, so a
+    # hung reset must not wedge every later message for the route behind it.
+    lock = _session_lock(key)
+    try:
+        await asyncio.wait_for(lock.acquire(), _LOCK_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "session-reset-policy: waited %ss for an in-flight reset of %s; evaluating unserialized",
+            _LOCK_WAIT_SECONDS, key,
+        )
         return await _evaluate_and_reset(event, gateway, session_store, source, policy, key)
+    try:
+        return await _evaluate_and_reset(event, gateway, session_store, source, policy, key)
+    finally:
+        lock.release()
 
 
 async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, source: Any,
