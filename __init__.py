@@ -169,6 +169,7 @@ import math
 import re
 import threading
 import time
+import weakref
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -177,6 +178,37 @@ logger = logging.getLogger("hermes.plugins.session_reset_policy")
 __version__ = "0.5.0"
 
 _META_KEY = "srp_last_user_inbound"
+
+# Per-session-key serialization of the check+reset (see ``_session_lock``).
+# Weak values: an entry lives only while some coroutine holds or waits on its
+# lock, so the map stays bounded by in-flight messages, with no pruning.
+_SESSION_LOCKS: "weakref.WeakValueDictionary[Any, asyncio.Lock]" = weakref.WeakValueDictionary()
+# Longest a message waits behind an in-flight reset before evaluating anyway.
+_LOCK_WAIT_SECONDS = 30.0
+
+
+def _session_lock(session_key: str) -> asyncio.Lock:
+    """The lock that orders policy evaluation for *session_key*.
+
+    The reset awaits the gateway's ``/new`` funnel (around a second or more).
+    Without a lock, a second message for the same route arriving during that
+    await evaluated the route unserialized: it either saw the freshly rotated
+    route and finished the hook first, so its turn started ahead of the earlier
+    message, or it read the stale clock too and rotated the route again.
+    ``asyncio.Lock`` wakes waiters in FIFO order, so hooks for one route now
+    complete in arrival order and a later message sees the rotated session.
+    Keyed per running loop as well, since an ``asyncio.Lock`` binds to one loop.
+    """
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    map_key = (loop_id, session_key)
+    lock = _SESSION_LOCKS.get(map_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SESSION_LOCKS[map_key] = lock
+    return lock
 
 # Source authorization (issue #17): the gateway's profile-aware wrapper first,
 # the older unwrapped name only as a fallback for trees that predate it.
@@ -607,9 +639,33 @@ async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
     if not policy:
         return None
     key = _resolve_session_key(gateway, source, session_key)
+    if key is None:
+        return None
+    # Hold the route's lock across lookup, evaluation and reset: a message that
+    # arrives while an earlier one is resetting waits, then re-reads the route.
+    # The wait is bounded: pre_gateway_dispatch has no gateway timeout, so a
+    # hung reset must not wedge every later message for the route behind it.
+    lock = _session_lock(key)
+    try:
+        await asyncio.wait_for(lock.acquire(), _LOCK_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "session-reset-policy: waited %ss for an in-flight reset of %s; evaluating unserialized",
+            _LOCK_WAIT_SECONDS, key,
+        )
+        return await _evaluate_and_reset(event, gateway, session_store, source, policy, key)
+    try:
+        return await _evaluate_and_reset(event, gateway, session_store, source, policy, key)
+    finally:
+        lock.release()
+
+
+async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, source: Any,
+                              policy: Dict[str, Any], key: str) -> Optional[Dict[str, str]]:
+    """The check+reset for one route; callers hold ``_session_lock(key)``."""
     entry = _lookup_entry(session_store, key)
-    if key is None or entry is None:
-        return None  # no key or no route yet -> brand-new conversation anyway
+    if entry is None:
+        return None  # no route yet -> brand-new conversation anyway
 
     now = datetime.now()
     last = _last_user_inbound(entry)
