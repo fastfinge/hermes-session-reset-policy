@@ -658,6 +658,95 @@ def test_maybe_reset_survives_missing_key_helper(plugin, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Back-to-back messages for one route while a policy reset is in flight. The
+# reset awaits the gateway funnel; a second message must not overtake the first
+# (it would start its turn first) nor rotate the route a second time.
+# ---------------------------------------------------------------------------
+
+def _two_messages_during_slow_reset(plugin, tmp_path, *, rotate_first):
+    """Fire two hooks for one stale route, the second 10ms into the first's
+    0.2s reset. ``rotate_first``: the funnel rotates the route, then spends the
+    delay on its tail (the real funnel's shape); otherwise it delays first.
+    Returns (hook completion order, funnel call count, final entry, stamped)."""
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=120)
+    mod = _import_tree_module("gateway.session")
+    calls = []
+
+    def rotate():
+        old = store._entries[key]
+        store._entries[key] = mod.SessionEntry(
+            session_key=key, session_id=f"rotated-{len(calls)}",
+            created_at=datetime.now(), updated_at=datetime.now(),
+            origin=old.origin, platform=None, chat_type="dm",
+        )
+
+    async def funnel(evt):
+        calls.append(evt)
+        if rotate_first:
+            rotate()
+            await asyncio.sleep(0.2)
+        else:
+            await asyncio.sleep(0.2)
+            rotate()
+
+    gateway = _Gw(_session_key_for_source=lambda src: key, _handle_reset_command=funnel)
+    done = []
+
+    async def hook(name, delay):
+        await asyncio.sleep(delay)
+        event = SimpleNamespace(source=_real_source(), internal=False,
+                                get_command_args=lambda: name)
+        await plugin._maybe_reset(event, gateway, store)
+        done.append(name)
+
+    async def both():
+        await asyncio.gather(hook("msg1", 0), hook("msg2", 0.01))
+
+    policy = {"mode": "idle", "idle_minutes": 60}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        _run(both())
+    stamped = store.get_session_metadata(key, plugin._META_KEY) is not None
+    return done, len(calls), store.lookup_by_session_key(key), stamped
+
+
+def test_second_message_waits_for_in_flight_reset(plugin, tmp_path):
+    """The funnel rotates early, so an unserialized second message saw a fresh
+    route, skipped the reset and finished its hook ahead of the first (its turn
+    then started first). Hooks for one route must complete in arrival order."""
+    done, resets, entry, stamped = _two_messages_during_slow_reset(plugin, tmp_path, rotate_first=True)
+    assert done == ["msg1", "msg2"]
+    assert resets == 1
+    assert entry.session_id == "rotated-1"
+    assert stamped
+
+
+def test_second_message_does_not_reset_twice(plugin, tmp_path):
+    """If the rotation lands late in the funnel, an unserialized second message
+    read the stale clock too and rotated the route a second time."""
+    done, resets, entry, _ = _two_messages_during_slow_reset(plugin, tmp_path, rotate_first=False)
+    assert resets == 1
+    assert done == ["msg1", "msg2"]
+    assert entry.session_id == "rotated-1"
+
+
+def test_session_lock_map_is_bounded(plugin):
+    """Lock entries live only while a coroutine holds or awaits them."""
+    import gc
+
+    async def use(key):
+        async with plugin._session_lock(key):
+            await asyncio.sleep(0)
+
+    async def many():
+        await asyncio.gather(*(use(f"k{i}") for i in range(50)))
+
+    _run(many())
+    gc.collect()
+    assert len(plugin._SESSION_LOCKS) == 0
+
+
+# ---------------------------------------------------------------------------
 # The REAL /new reset funnel — GatewaySessionCommandsMixin bodies bound to a
 # minimal runner stub, run against the REAL SessionStore (review #2, items 1-3:
 # run-generation bump, cached-agent eviction, conversation-scope clear,
