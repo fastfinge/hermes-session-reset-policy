@@ -8,15 +8,29 @@ on:
 env:
   # The integration tests import the real gateway SessionStore/SessionEntry
   # and bind the real /new reset funnel (GatewaySessionCommandsMixin).
-  # Pinned to the v1.0.0 release (2e0157dd). v0.23.3 (caafe538) moved the
-  # gateway session DB onto the storage interface
-  # (persistence_assembly.open_persistence): the suite must exercise that
-  # layout, so a reset path that reaches for private session storage is caught
-  # against the tree that actually has it. v1.0.0 adds the profile-scope
-  # prefetch in the /new funnel (run_inbound.py), which the gateway double
-  # must model. Re-ran the full suite (104 passed on CPython
-  # 3.13 and 3.14) against a clean v1.0.0 tree before moving the pin.
-  HERMES_REF: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+  #
+  # Pinned to the v1.0.5 release (e84079c3, published 2026-12-16), which is the
+  # tree the host runs: a source checkout of the official repo follows the
+  # latest published stable release rather than main
+  # (hermes_cli/update_channel.py: default_channel), so main is over a thousand
+  # commits ahead of anything production executes. Pin what production runs, or
+  # CI goes green on code that is already dead - at the v1.0.0 pin the suite
+  # still passed with the fast path reaching SessionStore._entry_locked, which
+  # upstream removed in 1fe0c9acda (2026-12-13, four releases earlier).
+  #
+  # v1.0.4 moved the funnel's import chain out of gateway/ into
+  # tools/terminal_tool -> terminal_backends, which is why requirements-dev.txt
+  # gained requests and psutil at this pin (v1.0.5 needs them as well).
+  # Historical, still load-bearing: v0.23.3 (caafe538) moved the gateway session
+  # DB onto the storage interface (persistence_assembly.open_persistence), so a
+  # reset path that reaches for private session storage is caught against the
+  # tree that actually has it; v1.0.0 added the profile-scope prefetch in the
+  # /new funnel (run_inbound.py), which the gateway double must model.
+  #
+  # Re-ran the full suite before moving the pin (2026-12-16): clean tree, venv
+  # built from requirements.txt + requirements-dev.txt, CPython 3.14.10 -
+  # 108 passed / 0 skipped at v1.0.5, and 108 passed / 0 skipped at v1.0.4.
+  HERMES_REF: e84079c39520fd83a678a41cbeaab2c01dc4c114
 
 jobs:
   pytest:
