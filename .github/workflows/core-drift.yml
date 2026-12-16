@@ -1,0 +1,74 @@
+name: core drift
+
+# The pytest workflow pins the core tree to the release the host runs (see the
+# HERMES_REF comment there). That pin rots the moment upstream publishes a
+# release, and a rotted pin is worse than no pin: it goes green on code that
+# production no longer executes. This job is the alarm for that - it runs the
+# same suite against the newest upstream release tag, using nothing but the
+# actions/checkout token.
+#
+# Red here means one of two things:
+#   1. the suite fails on the newest release -> fix the plugin (or the suite)
+#      before the host's nightly update moves it onto that release;
+#   2. it passed -> the pin is behind and the workflow file is due a bump.
+# Either way the job summary names both refs.
+on:
+  schedule:
+    - cron: "23 13 * * 1" # Mondays, 13:23 UTC
+  workflow_dispatch:
+
+jobs:
+  newest-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Resolve newest upstream stable release
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # releases/latest, NOT a version sort of the tag list: upstream's tag
+          # history still carries date-based tags (v2026.9.x), which sort above
+          # v1.0.x and would resolve to a tag from last September.
+          RELEASE=$(curl -sS --fail \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/NousResearch/hermes-agent/releases/latest)
+          TAG=$(printf '%s' "$RELEASE" | jq -r '.tag_name // empty')
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected release tag: '$TAG'" >&2; exit 1 ;;
+          esac
+          PIN=$(grep -oE 'HERMES_REF: [0-9a-f]+' .github/workflows/pytest.yml | awk '{print $2}')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "newest upstream stable release: $TAG"
+            echo "pinned ref in pytest.yml: $PIN"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "resolved: $TAG"
+
+      - name: Fetch that tree
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ steps.rel.outputs.tag }}
+          path: hermes-agent-src
+          fetch-depth: 1
+
+      - name: Place Hermes tree at ~/.hermes/hermes-agent
+        run: |
+          mkdir -p ~/.hermes
+          mv "$GITHUB_WORKSPACE/hermes-agent-src" ~/.hermes/hermes-agent
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run test suite
+        run: python -m pytest tests/ -q

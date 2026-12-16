@@ -8,3 +8,19 @@ httpx
 # gateway.run -> hermes_cli.env_loader, which imports dotenv at module level
 # (deliberately, so a wiped install fails there).
 python-dotenv
+# Added with the v1.0.4 pin (v1.0.5 needs them too). At v1.0.4 the funnel's
+# import chain moved out of gateway/ into terminal_backends, which imports both
+# of these at module level:
+# gateway.slash_commands_session -> gateway.run -> gateway.run_turn ->
+# gateway.run_turn_runner -> gateway.session_execution ->
+# gateway.session_api_turn -> gateway.session_authority ->
+# gateway.user_device_bridge -> tools.user_device.binding ->
+# tools.terminal_tool -> terminal_backends.lifecycle ->
+# terminal_backends.backends -> terminal_backends.managed_modal (requests) and
+# -> terminal_backends.modal -> terminal_backends.file_sync (psutil).
+# Without them the funnel raises ModuleNotFoundError, the plugin logs "falling
+# back to a bare store rotation", and the three real-funnel tests fail on a
+# missing eviction instead of on the import that caused it. The v1.0.0 chain
+# stayed inside gateway/ and needed neither.
+requests
+psutil
