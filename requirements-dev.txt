@@ -8,7 +8,7 @@ httpx
 # gateway.run -> hermes_cli.env_loader, which imports dotenv at module level
 # (deliberately, so a wiped install fails there).
 python-dotenv
-# Added with the v1.0.4 pin (v1.0.5 needs them too). At v1.0.4 the funnel's
+# Added with the v1.0.4 pin (v1.0.5 and v1.0.6 need them too). At v1.0.4 the funnel's
 # import chain moved out of gateway/ into terminal_backends, which imports both
 # of these at module level:
 # gateway.slash_commands_session -> gateway.run -> gateway.run_turn ->

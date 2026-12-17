@@ -9,7 +9,7 @@ env:
   # The integration tests import the real gateway SessionStore/SessionEntry
   # and bind the real /new reset funnel (GatewaySessionCommandsMixin).
   #
-  # Pinned to the v1.0.5 release (e84079c3, published 2026-12-16), which is the
+  # Pinned to the v1.0.6 release (bfc3c81c, published 2026-12-16), which is the
   # tree the host runs: a source checkout of the official repo follows the
   # latest published stable release rather than main
   # (hermes_cli/update_channel.py: default_channel), so main is over a thousand
@@ -20,17 +20,26 @@ env:
   #
   # v1.0.4 moved the funnel's import chain out of gateway/ into
   # tools/terminal_tool -> terminal_backends, which is why requirements-dev.txt
-  # gained requests and psutil at this pin (v1.0.5 needs them as well).
+  # gained requests and psutil at this pin (v1.0.5 and v1.0.6 need them as
+  # well).
   # Historical, still load-bearing: v0.23.3 (caafe538) moved the gateway session
   # DB onto the storage interface (persistence_assembly.open_persistence), so a
   # reset path that reaches for private session storage is caught against the
   # tree that actually has it; v1.0.0 added the profile-scope prefetch in the
-  # /new funnel (run_inbound.py), which the gateway double must model.
+  # /new funnel (run_inbound.py), which the gateway double must model; v1.0.6
+  # passes the delivery's arrival stamp through the funnel's
+  # _hm_stop_owner_turn (slash_commands_session.py), which the double models
+  # too - without that keyword the funnel raises TypeError, the plugin logs
+  # "falling back to a bare store rotation", and the three real-funnel tests
+  # fail on a missing eviction instead of on the signature that caused it.
   #
-  # Re-ran the full suite before moving the pin (2026-12-16): clean tree, venv
+  # Re-ran the full suite before moving the pin (2026-12-17): clean tree, venv
   # built from requirements.txt + requirements-dev.txt, CPython 3.14.10 -
-  # 108 passed / 0 skipped at v1.0.5, and 108 passed / 0 skipped at v1.0.4.
-  HERMES_REF: e84079c39520fd83a678a41cbeaab2c01dc4c114
+  # 111 passed / 0 skipped at v1.0.6, and 108 passed / 0 skipped at v1.0.4.
+  # v1.0.5 was skipped only because v1.0.6 was published hours after it; the
+  # double change is backward compatible (arrival defaults), and it was run
+  # green at v1.0.5 as well.
+  HERMES_REF: bfc3c81caa2837c53baa6930c3c9a458b1c0acc0
 
 jobs:
   pytest:
