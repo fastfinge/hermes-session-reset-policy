@@ -122,6 +122,13 @@ not skipped: it happens on the first message after such a pause while the
 route was created before the boundary (``SessionEntry.created_at``; a reset
 stamps it, so a deferred cut fires at most once).
 
+Skipped platforms
+-----------------
+``skip_platforms`` (default empty) lists platform names, as the gateway names
+the message source (``discord``, ``slack``, ...; case-insensitive), on which
+the hook does nothing: no reset, notice or carry-over, and no clock write. The
+check runs right after the policy read, before the session key is resolved.
+
 Carry-over (optional)
 ---------------------
 ``carry_over: {enabled: true}`` captures the last user/assistant turns of the
@@ -214,6 +221,7 @@ def _session_lock(session_key: str) -> asyncio.Lock:
 # the older unwrapped name only as a fallback for trees that predate it.
 _AUTH_HELPERS = ("_is_user_authorized_for_source", "_is_user_authorized")
 _auth_helper_warned = False
+_skip_platforms_warned = False
 
 
 def _read_session_reset_policy(profile: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -337,6 +345,32 @@ def _daily_min_idle(policy: Dict[str, Any]) -> float:
             or not math.isfinite(value) or value < 0):
         return 0.0
     return float(value)
+
+
+def _skip_platforms(policy: Dict[str, Any]) -> frozenset:
+    """``skip_platforms`` as lower-cased platform names; empty when unset or malformed.
+
+    Anything but a list of strings is ignored with a one-time warning, so a
+    typo leaves the policy applied everywhere rather than off somewhere.
+    """
+    global _skip_platforms_warned
+    value = policy.get("skip_platforms")
+    if value is None:
+        return frozenset()
+    if isinstance(value, list) and all(isinstance(name, str) for name in value):
+        return frozenset(name.strip().lower() for name in value if name.strip())
+    if not _skip_platforms_warned:
+        _skip_platforms_warned = True
+        logger.warning(
+            "session-reset-policy: invalid skip_platforms (expected a list of platform names); "
+            "applying the policy on every platform")
+    return frozenset()
+
+
+def _platform_name(source: Any) -> str:
+    """The source's platform as the gateway names it (``Platform.value``), lower-cased."""
+    platform = getattr(source, "platform", None)
+    return str(getattr(platform, "value", platform) or "").lower()
 
 
 def _session_in_flight(entry: Any) -> bool:
@@ -637,6 +671,10 @@ async def _maybe_reset(event: Any, gateway: Any, session_store: Any,
     profile = getattr(source, "profile", None)
     policy = _read_session_reset_policy(profile)
     if not policy:
+        return None
+    if _platform_name(source) in _skip_platforms(policy):
+        # Opted out on this platform (module docstring, "Skipped platforms"):
+        # no reset, notice or carry-over, and no clock write.
         return None
     key = _resolve_session_key(gateway, source, session_key)
     if key is None:

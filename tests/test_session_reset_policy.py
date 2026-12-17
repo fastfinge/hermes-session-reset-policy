@@ -1779,3 +1779,73 @@ def test_issue17_async_authorization_helper_fails_closed(plugin, tmp_path):
     assert store.lookup_by_session_key(key).session_id == "seed-sid"
     assert store.get_session_metadata(key, "srp_last_user_inbound") is None
 
+
+
+# ---------------------------------------------------------------------------
+# skip_platforms — the policy does nothing at all for an inbound message on a
+# listed platform, and is unchanged on every other platform of the profile
+# ---------------------------------------------------------------------------
+
+def _discord_thread_source():
+    session_mod = _import_tree_module("gateway.session")
+    cfg = _import_tree_module("gateway.config")
+    return session_mod.SessionSource(
+        platform=cfg.Platform.DISCORD, chat_id="test-channel", chat_type="thread",
+        user_id="tester", thread_id="test-thread")
+
+
+def test_skip_platforms_leaves_a_listed_platform_alone(plugin, tmp_path):
+    """Past the idle boundary on a skipped platform: no reset, notice or
+    carry-over read, and the activity clock is not written. The listed name
+    matches the source's platform case-insensitively."""
+    store = _make_real_store(tmp_path)
+    key, _entry = _seed_route(store, key="agent:main:discord:thread:test-thread",
+                              updated_minutes_ago=120)
+    store.load_transcript = mock.Mock(return_value=list(_TRANSCRIPT))
+    gateway = _Gw(_session_key_for_source=lambda src: key, _adapter_for_source=mock.Mock())
+    event = SimpleNamespace(source=_discord_thread_source(), internal=False)
+    policy = dict(_carry_policy(), notify=True, skip_platforms=["Discord"])
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+
+    assert store.lookup_by_session_key(key).session_id == "seed-sid"
+    assert store.get_session_metadata(key, "srp_last_user_inbound") is None
+    store.load_transcript.assert_not_called()
+    gateway._adapter_for_source.assert_not_called()
+    assert plugin._carry_pending == {}
+
+
+def test_skip_platforms_still_resets_other_platforms(plugin, tmp_path):
+    """The same profile's policy still applies on a platform that is not listed."""
+    store = _make_real_store(tmp_path)
+    key, _entry = _seed_route(store, updated_minutes_ago=120)
+    gateway = _Gw(_session_key_for_source=lambda src: key)
+    event = SimpleNamespace(source=_real_source(), internal=False)
+    policy = {"mode": "idle", "idle_minutes": 60, "skip_platforms": ["discord"]}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+
+    new_entry = store.lookup_by_session_key(key)
+    assert new_entry.session_id != "seed-sid"
+    assert new_entry.is_fresh_reset is True
+    assert store.get_session_metadata(key, "srp_last_user_inbound") is not None
+
+
+def test_skip_platforms_invalid_value_warns_once_and_changes_nothing(plugin, tmp_path, caplog):
+    """A bare string is not a list of names: one warning across messages, and
+    the policy applies as if the key were absent."""
+    store = _make_real_store(tmp_path)
+    key, _entry = _seed_route(store, updated_minutes_ago=120)
+    gateway = _Gw(_session_key_for_source=lambda src: key)
+    event = SimpleNamespace(source=_real_source(), internal=False)
+    policy = {"mode": "idle", "idle_minutes": 60, "skip_platforms": "telegram"}
+    with caplog.at_level("WARNING", logger="hermes.plugins.session_reset_policy"), \
+         mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+        first = store.lookup_by_session_key(key).session_id
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+
+    assert first != "seed-sid"  # reset as usual
+    assert store.lookup_by_session_key(key).session_id == first  # second message: clock stamp only
+    warnings = [r for r in caplog.records if "invalid skip_platforms" in r.getMessage()]
+    assert len(warnings) == 1

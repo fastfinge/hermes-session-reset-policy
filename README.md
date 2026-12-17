@@ -96,6 +96,7 @@ session_reset:
   notify: true                 # send a chat notice after an automatic reset
   notify_timeout_seconds: 5    # maximum wait for notice delivery
   daily_min_idle_minutes: 180   # daily cut only after >= 3 h without a user message
+  skip_platforms: [discord]     # leave conversations on these platforms alone
   carry_over:
     enabled: true               # default false
     turns: 6                    # up to 12 recent user/assistant text messages (1-20 pairs)
@@ -133,6 +134,20 @@ message after a pause of N minutes while the route still predates the boundary
 (e.g. boundary 04:00, chat until 04:27, next message 10:00: fresh session at
 10:00). `0` (the default) keeps the historical behaviour: cut on the first
 message past the boundary. It does not affect `idle` mode.
+
+### `skip_platforms`
+
+On some platforms a conversation is already one unit of work, such as a
+Discord or Slack thread, and an idle or daily reset would split it into
+several sessions. `skip_platforms` lists the platforms on which the policy
+does nothing: no reset, no notice, no carry-over, and no update of the
+activity clock. Other platforms served by the same profile keep the policy.
+Use the platform name the gateway uses for the message source (`discord`,
+`slack`, `telegram`, ...); case does not matter. The default is an empty list,
+so the policy applies everywhere. A value that is not a list of names logs a
+warning and is ignored. Because a skipped conversation's activity clock is not
+updated, taking a platform off the list can reset such a conversation on its
+next message if its last recorded activity is past the boundary.
 
 ### `carry_over`
 
