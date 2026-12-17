@@ -802,7 +802,8 @@ def _real_funnel_gateway(store, key):
     slash_mod = _import_tree_module("gateway.slash_commands_session")
     mixin = slash_mod.GatewaySessionCommandsMixin
 
-    calls = SimpleNamespace(invalidated=[], released=[], evicted=[], cleared=[], finalize=[], stopped=[])
+    calls = SimpleNamespace(invalidated=[], released=[], evicted=[], cleared=[], finalize=[],
+                            stopped=[], arrivals=[])
 
     class _Hooks:
         def __init__(self):
@@ -829,9 +830,11 @@ def _real_funnel_gateway(store, key):
     gw._is_telegram_topic_lane = lambda source: False
     gw._session_db = None
     # v0.23's funnel first stops the route owner's turn through the session authority; with no
-    # authority that is a no-op, so a recorder stands in.
-    async def _hm_stop_owner_turn(k):
+    # authority that is a no-op, so a recorder stands in. v1.0.6 hands that stop the delivery's
+    # arrival stamp, so the stand-in takes (and records) the keyword too.
+    async def _hm_stop_owner_turn(k, *, arrival=None):
         calls.stopped.append(k)
+        calls.arrivals.append(arrival)
     gw._hm_stop_owner_turn = _hm_stop_owner_turn
     # v0.23.2 scopes the /new event hooks to the owning profile; a single-profile stand-in needs no
     # runtime scope.
@@ -871,6 +874,10 @@ def test_maybe_reset_runs_the_real_new_funnel(plugin, tmp_path, hook_recorder, m
     assert calls.released == [key]
     assert calls.evicted == [key]
     assert calls.cleared == [(key, "session_reset")]
+    # The stop the funnel opens with carries no arrival stamp here: the plugin hands the funnel a
+    # text-free copy of a plain message, so there is no relay arrival to pass on.
+    assert calls.stopped == [key]
+    assert calls.arrivals == [None]
     # Item 2: gateway session:end / session:reset hooks + on_session_finalize.
     assert [name for name, _ in gw.hooks.emitted] == ["session:end", "session:reset"]
     assert gw.hooks.emitted[0][1]["session_key"] == key
