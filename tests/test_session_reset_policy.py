@@ -1875,7 +1875,7 @@ def _turn(started, ended):
             {"role": "assistant", "content": "done", "finish_reason": "stop", "timestamp": _ago(ended)}]
 
 
-def _reply(plugin, tmp_path, transcript, *, last_message=23, **policy):
+def _reply(plugin, tmp_path, transcript, *, last_message=23, background=False, **policy):
     """One message, *last_message* minutes after the previous one. Returns (rotated, clock stamped)."""
     store = _make_real_store(tmp_path)
     key, _ = _seed_route(store, updated_minutes_ago=last_message)
@@ -1883,7 +1883,8 @@ def _reply(plugin, tmp_path, transcript, *, last_message=23, **policy):
     gateway = _Gw(_session_key_for_source=lambda src: key)
     event = SimpleNamespace(source=_real_source(), internal=False)
     policy = {"mode": "idle", "idle_minutes": 15, "count_agent_work": True, **policy}
-    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy), \
+            mock.patch.object(plugin, "_background_work_live", return_value=background):
         assert _run(plugin._maybe_reset(event, gateway, store)) is None
     return (store.lookup_by_session_key(key).session_id != "seed-sid",
             store.get_session_metadata(key, "srp_last_user_inbound") is not None)
@@ -1911,6 +1912,10 @@ def test_agent_work_is_off_by_default(plugin, tmp_path):
     assert _reply(plugin, tmp_path, _turn(23, 2), count_agent_work=False)[0] is True
 
 
+def test_live_background_work_defers_without_advancing_the_clock(plugin, tmp_path):
+    assert _reply(plugin, tmp_path, [], last_message=60, background=True) == (False, False)
+
+
 def test_unreadable_transcript_falls_back_to_the_user_clock(plugin, tmp_path):
     def broken(sid):
         raise RuntimeError("db locked")
@@ -1933,6 +1938,30 @@ def test_turn_across_the_daily_hour_does_not_swallow_the_cut(plugin):
     assert plugin._time_reset_reason(paused, last, now, last, worked) == "daily"
     assert plugin._time_reset_reason(paused, last, now.replace(hour=7), last, worked) is None
     assert plugin._time_reset_reason(paused, last, now.replace(hour=7), last) == "daily"
+
+
+def _first_tree_module(*names):
+    """The first of *names* the installed Hermes tree has (a module's current home, then its old one)."""
+    if not HERMES_TREE.is_dir():
+        pytest.skip("Hermes tree not present on this host")
+    sys.path.insert(0, str(HERMES_TREE))
+    for name in names:
+        with contextlib.suppress(ModuleNotFoundError):
+            return importlib.import_module(name)
+    pytest.skip(f"Hermes tree has none of {names}")
+
+
+def test_background_probe_reads_the_real_registries(plugin):
+    registry = _first_tree_module("terminal_backends.process_registry", "tools.process_registry").process_registry
+    delegations = _first_tree_module("agent.subagents.background", "tools.async_delegation")
+    key = "agent:main:telegram:dm:probe"
+    assert plugin._background_work_live(key, "sid") is False
+    with mock.patch.object(registry, "has_active_for_session", return_value=True) as active:
+        assert plugin._background_work_live(key, "sid") is True
+    active.assert_called_once_with(key, max_active_age=plugin._BACKGROUND_WORK_MAX_AGE_S)
+    with mock.patch.dict(delegations._records, {"d1": {"status": "running", "parent_session_id": "sid"}}):
+        assert plugin._background_work_live(key, "sid") is True
+        assert plugin._background_work_live(key, "other") is False
 
 
 @pytest.mark.parametrize("mirrored_after", [False, True])

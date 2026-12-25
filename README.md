@@ -69,7 +69,8 @@ treating an unverified sender as authorized.
 
 Because the trigger is the first *inbound message* past the boundary — never a
 timer — there are no background writes, no timer threads, and background/cron
-activity can neither keep a session alive nor reset it.
+activity can neither keep a session alive nor reset it (the optional
+`count_agent_work` below lets the session's own background work keep it).
 
 ## Config
 
@@ -157,12 +158,17 @@ longer than `idle_minutes`, the reply you send as soon as it finishes is already
 past the boundary, and it resets the conversation that turn just completed.
 
 With `count_agent_work: true`, a message past the boundary is checked once more
-before anything is reset: the pause runs from the newest row a real turn wrote
-to this conversation (tool results, and assistant messages with a
-`finish_reason`) when that is later than your last message. This covers
-`idle_minutes` and `daily_min_idle_minutes`. A daily cut without
-`daily_min_idle_minutes` has no pause to measure, so it still happens on the
-first message past `at_hour`.
+before anything is reset:
+
+- The pause runs from the newest row a real turn wrote to this conversation
+  (tool results, and assistant messages with a `finish_reason`) when that is
+  later than your last message. This covers `idle_minutes` and
+  `daily_min_idle_minutes`. A daily cut without `daily_min_idle_minutes` has no
+  pause to measure, so it still happens on the first message past `at_hour`.
+- While the session has a live async delegation, or a background process started
+  less than four hours ago, the reset is deferred, as it is for a turn in
+  flight. A reset would interrupt those delegations. The four-hour cap keeps a
+  forgotten server from blocking resets forever.
 
 Messages mirrored into the conversation without a turn, such as cron posts, do
 not count. The transcript is read only for a message that is already past the

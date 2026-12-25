@@ -136,7 +136,9 @@ activity. Without it the pause is measured from the last user message, so a
 reply sent right after a turn that ran longer than ``idle_minutes`` resets the
 conversation that turn just finished. With it, the pause runs from the newest
 row a real turn wrote to the route's transcript (tool rows, and assistant rows
-with a ``finish_reason``) when that is later. Rows mirrored into the transcript without a turn
+with a ``finish_reason``) when that is later, and live background work of the
+session (async delegations, and processes younger than four hours) defers the
+reset like a turn in flight. Rows mirrored into the transcript without a turn
 (cron posts, ``send_message`` deliveries) carry no ``finish_reason`` and do not
 count; background-review forks persist nothing, so they do not either. The
 daily cut without ``daily_min_idle_minutes`` has no pause to measure and is
@@ -198,6 +200,10 @@ logger = logging.getLogger("hermes.plugins.session_reset_policy")
 __version__ = "0.5.0"
 
 _META_KEY = "srp_last_user_inbound"
+
+# ``count_agent_work``: a background process older than this no longer keeps its session, so a
+# forgotten server cannot block resets forever.
+_BACKGROUND_WORK_MAX_AGE_S = 4 * 3600.0
 
 # Per-session-key serialization of the check+reset (see ``_session_lock``).
 # Weak values: an entry lives only while some coroutine holds or waits on its
@@ -426,6 +432,37 @@ def _last_agent_work(session_store: Any, entry: Any) -> Optional[datetime]:
     except Exception:
         logger.debug("session-reset-policy: agent-work read failed for %s", sid, exc_info=True)
         return None
+
+
+#: Missing-module names that mean "older core" for the process registry (same rule as
+#: ``_CANONICAL_DELEGATION_MODULES``).
+_CANONICAL_PROCESS_MODULES = ("terminal_backends", "terminal_backends.process_registry")
+
+
+def _background_work_live(session_key: str, session_id: Optional[str]) -> bool:
+    """True while this session still has a recent background process or a delegation running."""
+    try:
+        try:
+            from terminal_backends.process_registry import process_registry
+        except ModuleNotFoundError as exc:
+            if exc.name not in _CANONICAL_PROCESS_MODULES:
+                raise
+            from tools.process_registry import process_registry
+        if process_registry.has_active_for_session(session_key, max_active_age=_BACKGROUND_WORK_MAX_AGE_S):
+            return True
+    except Exception:
+        logger.debug("session-reset-policy: process check failed", exc_info=True)
+    try:
+        try:
+            from agent.subagents.background import has_live_for_session
+        except ModuleNotFoundError as exc:
+            if exc.name not in _CANONICAL_DELEGATION_MODULES:
+                raise
+            from tools.async_delegation import has_live_for_session
+        return bool(has_live_for_session(parent_session_id=str(session_id or "")))
+    except Exception:
+        logger.debug("session-reset-policy: delegation check failed", exc_info=True)
+        return False
 
 
 def _lookup_entry(session_store: Any, session_key: Optional[str]) -> Any:
@@ -769,6 +806,12 @@ async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, sour
         return None  # normal dispatch; the next message re-evaluates the same boundary
     if policy.get("count_agent_work") is True:
         # The user was quiet, but was the agent? (module docstring, "Agent work")
+        if _background_work_live(key, getattr(entry, "session_id", None)):
+            logger.info(
+                "session-reset-policy: boundary '%s' reached for %s but background work is live; deferring (clock NOT advanced)",
+                reason, key,
+            )
+            return None  # like a turn in flight
         worked = _last_agent_work(session_store, entry)
         reason = _time_reset_reason(policy, last, now, getattr(entry, "created_at", None), worked)
         if reason is None:
