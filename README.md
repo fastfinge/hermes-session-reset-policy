@@ -97,6 +97,7 @@ session_reset:
   notify_timeout_seconds: 5    # maximum wait for notice delivery
   daily_min_idle_minutes: 180   # daily cut only after >= 3 h without a user message
   skip_platforms: [discord]     # leave conversations on these platforms alone
+  count_agent_work: true        # measure the pause from the agent's last work, too
   carry_over:
     enabled: true               # default false
     turns: 6                    # up to 12 recent user/assistant text messages (1-20 pairs)
@@ -148,6 +149,25 @@ so the policy applies everywhere. A value that is not a list of names logs a
 warning and is ignored. Because a skipped conversation's activity clock is not
 updated, taking a platform off the list can reset such a conversation on its
 next message if its last recorded activity is past the boundary.
+
+### `count_agent_work`
+
+By default the pause is measured from the last *user* message. When a turn runs
+longer than `idle_minutes`, the reply you send as soon as it finishes is already
+past the boundary, and it resets the conversation that turn just completed.
+
+With `count_agent_work: true`, a message past the boundary is checked once more
+before anything is reset: the pause runs from the newest row a real turn wrote
+to this conversation (tool results, and assistant messages with a
+`finish_reason`) when that is later than your last message. This covers
+`idle_minutes` and `daily_min_idle_minutes`. A daily cut without
+`daily_min_idle_minutes` has no pause to measure, so it still happens on the
+first message past `at_hour`.
+
+Messages mirrored into the conversation without a turn, such as cron posts, do
+not count. The transcript is read only for a message that is already past the
+boundary. If it cannot be read, your last message alone decides, as before. The
+default is `false`.
 
 ### `carry_over`
 

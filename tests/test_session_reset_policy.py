@@ -1856,3 +1856,96 @@ def test_skip_platforms_invalid_value_warns_once_and_changes_nothing(plugin, tmp
     assert store.lookup_by_session_key(key).session_id == first  # second message: clock stamp only
     warnings = [r for r in caplog.records if "invalid skip_platforms" in r.getMessage()]
     assert len(warnings) == 1
+
+
+# ---------------------------------------------------------------------------
+# count_agent_work: the agent's own work counts as activity
+# ---------------------------------------------------------------------------
+
+def _ago(minutes):
+    return (datetime.now() - timedelta(minutes=minutes)).timestamp()
+
+
+def _turn(started, ended):
+    """Rows of one agent turn, in minutes ago."""
+    return [{"role": "user", "content": "go", "timestamp": _ago(started)},
+            {"role": "assistant", "content": "", "tool_calls": [{}], "finish_reason": "tool_calls",
+             "timestamp": _ago(started)},
+            {"role": "tool", "content": "ok", "timestamp": _ago(ended)},
+            {"role": "assistant", "content": "done", "finish_reason": "stop", "timestamp": _ago(ended)}]
+
+
+def _reply(plugin, tmp_path, transcript, *, last_message=23, **policy):
+    """One message, *last_message* minutes after the previous one. Returns (rotated, clock stamped)."""
+    store = _make_real_store(tmp_path)
+    key, _ = _seed_route(store, updated_minutes_ago=last_message)
+    store.load_transcript = transcript if callable(transcript) else lambda sid: list(transcript)
+    gateway = _Gw(_session_key_for_source=lambda src: key)
+    event = SimpleNamespace(source=_real_source(), internal=False)
+    policy = {"mode": "idle", "idle_minutes": 15, "count_agent_work": True, **policy}
+    with mock.patch.object(plugin, "_read_session_reset_policy", return_value=policy):
+        assert _run(plugin._maybe_reset(event, gateway, store)) is None
+    return (store.lookup_by_session_key(key).session_id != "seed-sid",
+            store.get_session_metadata(key, "srp_last_user_inbound") is not None)
+
+
+def test_reply_right_after_a_long_turn_keeps_the_session(plugin, tmp_path):
+    """A 21 minute turn, answered two minutes after it ended, is not 23 idle minutes."""
+    assert _reply(plugin, tmp_path, _turn(23, 2)) == (False, True)
+
+
+def test_interrupted_turn_counts_through_its_tool_rows(plugin, tmp_path):
+    assert _reply(plugin, tmp_path, _turn(23, 2)[:-1]) == (False, True)
+
+
+def test_real_pause_after_the_work_still_resets(plugin, tmp_path):
+    assert _reply(plugin, tmp_path, _turn(40, 16), last_message=40)[0] is True
+
+
+def test_mirrored_delivery_is_not_agent_work(plugin, tmp_path):
+    notice = {"role": "assistant", "content": "cron post", "timestamp": _ago(1)}
+    assert _reply(plugin, tmp_path, [*_turn(70, 60), notice], last_message=70)[0] is True
+
+
+def test_agent_work_is_off_by_default(plugin, tmp_path):
+    assert _reply(plugin, tmp_path, _turn(23, 2), count_agent_work=False)[0] is True
+
+
+def test_unreadable_transcript_falls_back_to_the_user_clock(plugin, tmp_path):
+    def broken(sid):
+        raise RuntimeError("db locked")
+    assert _reply(plugin, tmp_path, broken)[0] is True
+
+
+@pytest.mark.parametrize("stamp", [None, "nope", float("nan"), -1, True, 1e30])
+def test_malformed_row_timestamps_are_ignored(plugin, tmp_path, stamp):
+    """A bad row is no evidence of work, and does not hide a good one."""
+    bad = [{"role": "assistant", "content": "x", "finish_reason": "stop", "timestamp": stamp}, "junk"]
+    assert _reply(plugin, tmp_path / "alone", bad)[0] is True
+    assert _reply(plugin, tmp_path / "mixed", [*bad, *_turn(23, 2)]) == (False, True)
+
+
+def test_turn_across_the_daily_hour_does_not_swallow_the_cut(plugin):
+    now = NOW.replace(hour=9)
+    last, worked = NOW.replace(hour=3, minute=50), NOW.replace(hour=4, minute=5)
+    assert plugin._time_reset_reason({"mode": "daily", "at_hour": 4}, last, now, last, worked) == "daily"
+    paused = {"mode": "daily", "at_hour": 4, "daily_min_idle_minutes": 180}
+    assert plugin._time_reset_reason(paused, last, now, last, worked) == "daily"
+    assert plugin._time_reset_reason(paused, last, now.replace(hour=7), last, worked) is None
+    assert plugin._time_reset_reason(paused, last, now.replace(hour=7), last) == "daily"
+
+
+@pytest.mark.parametrize("mirrored_after", [False, True])
+def test_last_agent_work_from_a_real_stored_transcript(plugin, tmp_path, mirrored_after):
+    """Rows written the way a turn writes them, read back through the real store. A delivery mirrored
+    after the turn is merged into its last row on replay and must not move the clock."""
+    store = _make_real_store(tmp_path)
+    messages = _import_tree_module("persistence.conversation.messages")
+    entry = store.get_or_create_session(_real_source())
+    for row in _turn(50, 20):
+        row.pop("tool_calls", None)
+        store.persistence.messages.append(entry.session_id, messages.NewMessage.from_live(row))
+    if mirrored_after:
+        store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "cron post", "timestamp": _ago(1)})
+    worked = plugin._last_agent_work(store, entry)
+    assert worked is not None and abs(worked.timestamp() - _ago(20)) < 5
