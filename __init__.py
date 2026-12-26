@@ -129,6 +129,21 @@ the message source (``discord``, ``slack``, ...; case-insensitive), on which
 the hook does nothing: no reset, notice or carry-over, and no clock write. The
 check runs right after the policy read, before the session key is resolved.
 
+Agent work (optional)
+---------------------
+``count_agent_work: true`` (default off) makes the agent's own work count as
+activity. Without it the pause is measured from the last user message, so a
+reply sent right after a turn that ran longer than ``idle_minutes`` resets the
+conversation that turn just finished. With it, the pause runs from the newest
+row a real turn wrote to the route's transcript (tool rows, and assistant rows
+with a ``finish_reason``) when that is later, and live background work of the
+session (async delegations, and processes younger than four hours) defers the
+reset like a turn in flight. Rows mirrored into the transcript without a turn
+(cron posts, ``send_message`` deliveries) carry no ``finish_reason`` and do not
+count; background-review forks persist nothing, so they do not either. The
+daily cut without ``daily_min_idle_minutes`` has no pause to measure and is
+unchanged by the agent's last row.
+
 Carry-over (optional)
 ---------------------
 ``carry_over: {enabled: true}`` captures the last user/assistant turns of the
@@ -185,6 +200,10 @@ logger = logging.getLogger("hermes.plugins.session_reset_policy")
 __version__ = "0.5.0"
 
 _META_KEY = "srp_last_user_inbound"
+
+# ``count_agent_work``: a background process older than this no longer keeps its session, so a
+# forgotten server cannot block resets forever.
+_BACKGROUND_WORK_MAX_AGE_S = 4 * 3600.0
 
 # Per-session-key serialization of the check+reset (see ``_session_lock``).
 # Weak values: an entry lives only while some coroutine holds or waits on its
@@ -288,15 +307,19 @@ def _last_user_inbound(entry: Any) -> Optional[datetime]:
 
 
 def _time_reset_reason(policy: Dict[str, Any], last: Optional[datetime], now: datetime,
-                       started: Optional[datetime] = None) -> Optional[str]:
+                       started: Optional[datetime] = None,
+                       worked: Optional[datetime] = None) -> Optional[str]:
     """Return "idle"/"daily" when *last* user activity is past the policy boundary, else None.
 
     Idle compares the user-activity clock against the threshold; daily fires on
     the first activity after the configured local hour. With
     ``daily_min_idle_minutes`` > 0 the daily cut additionally needs that much
     pause since *last*, and moves to the first such pause while the route
-    (*started*: the entry's ``created_at``) still predates the boundary. Fails
-    open (None) on any malformed value.
+    (*started*: the entry's ``created_at``) still predates the boundary. With
+    *worked* (``count_agent_work``) a pause runs from the later of *last* and
+    *worked*; whether the daily hour was crossed stays a question for *last*, so
+    a turn running across it cannot swallow the cut. Fails open (None) on any
+    malformed value.
     """
     try:
         mode = str(policy.get("mode") or "none")
@@ -308,10 +331,11 @@ def _time_reset_reason(policy: Dict[str, Any], last: Optional[datetime], now: da
             last = _parse_iso(last)
             if last is None:
                 return None
+        pause_from = max(last, worked) if isinstance(worked, datetime) else last
         if mode in ("idle", "both"):
             idle_minutes = policy.get("idle_minutes")
             if isinstance(idle_minutes, (int, float)) and idle_minutes > 0:
-                if now - last >= timedelta(minutes=float(idle_minutes)):
+                if now - pause_from >= timedelta(minutes=float(idle_minutes)):
                     return "idle"
         if mode in ("daily", "both"):
             at_hour = policy.get("at_hour")
@@ -331,7 +355,7 @@ def _time_reset_reason(policy: Dict[str, Any], last: Optional[datetime], now: da
                     if isinstance(started, str):
                         started = _parse_iso(started)
                     crossed = last < boundary or (started is not None and started < boundary)
-                    if crossed and now - last >= timedelta(minutes=min_idle):
+                    if crossed and now - pause_from >= timedelta(minutes=min_idle):
                         return "daily"
     except Exception:
         logger.debug("session_reset boundary evaluation failed; skipping", exc_info=True)
@@ -381,6 +405,64 @@ def _session_in_flight(entry: Any) -> bool:
     next startup, so treating it as in-flight is the conservative choice.
     """
     return bool(getattr(entry, "active_turn_token", None))
+
+
+def _last_agent_work(session_store: Any, entry: Any) -> Optional[datetime]:
+    """When a real turn last wrote to this route's transcript; None when unknown. Never raises.
+
+    A mirrored delivery is an assistant row without a ``finish_reason``: nobody was working,
+    so it is ignored.
+    """
+    loader = getattr(session_store, "load_transcript", None)
+    sid = getattr(entry, "session_id", None)
+    if not sid or not callable(loader):
+        return None
+    newest = 0.0
+    try:
+        for message in loader(sid) or ():
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role != "tool" and not (role == "assistant" and message.get("finish_reason")):
+                continue
+            stamp = message.get("timestamp")
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and newest < stamp <= time.time() + 60:
+                newest = float(stamp)
+        return datetime.fromtimestamp(newest) if newest else None
+    except Exception:
+        logger.debug("session-reset-policy: agent-work read failed for %s", sid, exc_info=True)
+        return None
+
+
+#: Missing-module names that mean "older core" for the process registry (same rule as
+#: ``_CANONICAL_DELEGATION_MODULES``).
+_CANONICAL_PROCESS_MODULES = ("terminal_backends", "terminal_backends.process_registry")
+
+
+def _background_work_live(session_key: str, session_id: Optional[str]) -> bool:
+    """True while this session still has a recent background process or a delegation running."""
+    try:
+        try:
+            from terminal_backends.process_registry import process_registry
+        except ModuleNotFoundError as exc:
+            if exc.name not in _CANONICAL_PROCESS_MODULES:
+                raise
+            from tools.process_registry import process_registry
+        if process_registry.has_active_for_session(session_key, max_active_age=_BACKGROUND_WORK_MAX_AGE_S):
+            return True
+    except Exception:
+        logger.debug("session-reset-policy: process check failed", exc_info=True)
+    try:
+        try:
+            from agent.subagents.background import has_live_for_session
+        except ModuleNotFoundError as exc:
+            if exc.name not in _CANONICAL_DELEGATION_MODULES:
+                raise
+            from tools.async_delegation import has_live_for_session
+        return bool(has_live_for_session(parent_session_id=str(session_id or "")))
+    except Exception:
+        logger.debug("session-reset-policy: delegation check failed", exc_info=True)
+        return False
 
 
 def _lookup_entry(session_store: Any, session_key: Optional[str]) -> Any:
@@ -722,6 +804,24 @@ async def _evaluate_and_reset(event: Any, gateway: Any, session_store: Any, sour
             reason, key,
         )
         return None  # normal dispatch; the next message re-evaluates the same boundary
+    if policy.get("count_agent_work") is True:
+        # The user was quiet, but was the agent? (module docstring, "Agent work")
+        if _background_work_live(key, getattr(entry, "session_id", None)):
+            logger.info(
+                "session-reset-policy: boundary '%s' reached for %s but background work is live; deferring (clock NOT advanced)",
+                reason, key,
+            )
+            return None  # like a turn in flight
+        worked = _last_agent_work(session_store, entry)
+        reason = _time_reset_reason(policy, last, now, getattr(entry, "created_at", None), worked)
+        if reason is None:
+            logger.info(
+                "session-reset-policy: keeping %s, the agent was working until %s", key, worked.strftime("%H:%M:%S"))
+            try:
+                session_store.set_session_metadata(key, _META_KEY, now.isoformat())
+            except Exception:
+                logger.debug("session_reset clock stamp failed", exc_info=True)
+            return None
 
     old_sid = getattr(entry, "session_id", None)
     carry_cfg = _carry_over_config(policy)
